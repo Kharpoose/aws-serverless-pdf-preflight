@@ -1,17 +1,24 @@
 """PDF checker Lambda.
 
-Step 2: S3 puts a message on an SQS queue when a PDF lands under uploads/,
-and the queue triggers this function. It reads the PDF and logs its page count
-and page sizes. Messages that fail 3 times are moved to a dead-letter queue.
-Later steps add preflight rules, DynamoDB and notifications.
+Step 3: a PDF that lands under uploads/ reaches this function through an SQS
+queue. The function reads it, applies the preflight rules (rules.py), saves the
+result in DynamoDB and moves the file to processed/ or rejected/.
+
+A PDF that breaks a rule, even one that can't be opened, is a normal result:
+"rejected". Only unexpected errors are retried and end up in the DLQ.
 """
 import io
 import json
 import logging
+import os
+from datetime import datetime, timezone
 from urllib.parse import unquote_plus
 
 import boto3
 from pypdf import PdfReader
+from pypdf.errors import DependencyError, PyPdfError
+
+import rules
 
 logger = logging.getLogger()
 logger.setLevel(logging.INFO)
@@ -19,6 +26,9 @@ logger.setLevel(logging.INFO)
 # Created once per execution environment (on a cold start) and reused by
 # every warm invocation that follows, instead of being rebuilt on each call.
 s3 = boto3.client("s3")
+table = boto3.resource("dynamodb").Table(os.environ["TABLE_NAME"])
+
+UPLOAD_PREFIX = "uploads/"
 
 # PDF page sizes are stored in points: 1 point = 1/72 inch = 25.4/72 mm.
 MM_PER_POINT = 25.4 / 72
@@ -30,24 +40,80 @@ def points_to_mm(value):
 
 def read_pdf_info(pdf_bytes):
     """Return the page count and the size of every page in millimetres."""
-    reader = PdfReader(io.BytesIO(pdf_bytes))
-    if reader.is_encrypted:
-        return {"encrypted": True}
+    try:
+        reader = PdfReader(io.BytesIO(pdf_bytes))
+        if reader.is_encrypted:
+            return {"readable": True, "encrypted": True}
 
-    pages = []
-    for number, page in enumerate(reader.pages, start=1):
-        box = page.mediabox
-        pages.append({
-            "page": number,
-            "widthMm": points_to_mm(box.width),
-            "heightMm": points_to_mm(box.height),
-            "rotation": page.rotation,  # 0, 90, 180 or 270 degrees
-        })
-    return {"encrypted": False, "pageCount": len(pages), "pages": pages}
+        pages = []
+        for number, page in enumerate(reader.pages, start=1):
+            # The TrimBox is the size after cutting. A press-ready A4 file is
+            # larger than A4 because of bleed and crop marks, so the MediaBox
+            # would be wrong. pypdf falls back to it if there is no TrimBox.
+            box = page.trimbox
+            pages.append({
+                "page": number,
+                "widthMm": points_to_mm(box.width),
+                "heightMm": points_to_mm(box.height),
+                "rotation": page.rotation,  # 0, 90, 180 or 270 degrees
+            })
+    except DependencyError:
+        # With AES-256 encryption pypdf needs the "cryptography" package just to
+        # open the file. Encrypted files are rejected anyway, so instead of adding
+        # that package, treat its absence as the answer.
+        return {"readable": True, "encrypted": True}
+    except PyPdfError as error:
+        # Only pypdf's own errors mean "bad PDF". Anything else (out of memory,
+        # a bug in our code) is not the file's fault and must not reject it.
+        logger.warning("Unreadable PDF: %s: %s", type(error).__name__, error)
+        return {"readable": False}
+
+    return {"readable": True, "encrypted": False, "pageCount": len(pages), "pages": pages}
+
+
+def save_result(key, etag, info, status, violations):
+    """Write the result. The same file with the same content has the same key
+    (fileKey + etag), so processing it twice overwrites one item instead of
+    creating a second one. That makes the write idempotent."""
+    item = {
+        "fileKey": key,
+        "etag": etag,
+        "status": status,
+        "violations": violations,
+        "checkedAt": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+    }
+    if info.get("pages"):
+        item["pageCount"] = info["pageCount"]
+        # None (stored as NULL) when page 1 has no allowed size.
+        item["pageSize"] = rules.size_name(info["pages"][0])
+    table.put_item(Item=item)
+
+
+def already_processed(key, etag):
+    response = table.get_item(Key={"fileKey": key, "etag": etag}, ConsistentRead=True)
+    return "Item" in response
+
+
+def move_file(bucket, key, etag, status):
+    """Move uploads/<name> to processed/<name> or rejected/<name>.
+
+    S3 has no "move" operation, so this is a copy followed by a delete. Both
+    only go through if the file is still the version we checked: somebody may
+    have uploaded a new one under the same name in the meantime.
+    """
+    target_key = f"{status}/{key.removeprefix(UPLOAD_PREFIX)}"
+    s3.copy_object(
+        Bucket=bucket,
+        Key=target_key,
+        CopySource={"Bucket": bucket, "Key": key},
+        CopySourceIfMatch=etag,
+    )
+    s3.delete_object(Bucket=bucket, Key=key, IfMatch=etag)
+    logger.info("Moved to s3://%s/%s", bucket, target_key)
 
 
 def process_upload(record):
-    """Read one uploaded PDF, described by one record of an S3 event."""
+    """Check one uploaded PDF, described by one record of an S3 event."""
     bucket = record["s3"]["bucket"]["name"]
     # Keys in S3 events are URL-encoded: "my file.pdf" arrives as "my+file.pdf".
     key = unquote_plus(record["s3"]["object"]["key"])
@@ -55,10 +121,34 @@ def process_upload(record):
 
     logger.info("Processing s3://%s/%s (%s bytes)", bucket, key, size)
 
-    obj = s3.get_object(Bucket=bucket, Key=key)
-    info = read_pdf_info(obj["Body"].read())
+    try:
+        obj = s3.get_object(Bucket=bucket, Key=key)
+    except s3.exceptions.NoSuchKey:
+        # SQS can deliver a message twice. If the first delivery already moved
+        # the file, there is nothing left to do. Otherwise the file is really
+        # missing, and that should be retried and end up in the DLQ.
+        if already_processed(key, record["s3"]["object"]["eTag"]):
+            logger.info("Already processed, skipping: %s", key)
+            return
+        raise
 
+    # The ETag identifies the content we are about to read. Use the one from this
+    # response, not from the event: the file may have been replaced since then.
+    etag = obj["ETag"]
+
+    info = read_pdf_info(obj["Body"].read())
     logger.info("PDF info: %s", json.dumps({"key": key, **info}))
+
+    violations = rules.check({"key": key, **info})
+    status = "rejected" if violations else "processed"
+    logger.info("Result: %s", json.dumps({"key": key, "status": status, "violations": violations}))
+
+    # Save first, move second. If the function stops in between, the file is
+    # still in uploads/ and the retry simply does both steps again. The other way
+    # round, a file could be moved without any record of why.
+    # (The ETag is in quotes here but not in S3 events, so store it without them.)
+    save_result(key, etag.strip('"'), info, status, violations)
+    move_file(bucket, key, etag, status)
 
 
 def process_message(message):

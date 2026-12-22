@@ -4,8 +4,9 @@ AWSTemplateFormatVersion: "2010-09-09"
 Transform: AWS::Serverless-2016-10-31
 Description: >
   Serverless PDF preflight pipeline.
-  Step 2: a PDF uploaded to S3 puts a message on an SQS queue; a Lambda function
-  reads the queue and logs basic PDF info. Messages that keep failing go to a DLQ.
+  Step 3: a PDF uploaded to S3 puts a message on an SQS queue; a Lambda function
+  checks it against the preflight rules, saves the result in DynamoDB and moves
+  the file to processed/ or rejected/. Messages that keep failing go to a DLQ.
 
 # Settings shared by every function in this template.
 Globals:
@@ -69,9 +70,9 @@ Resources:
         QueueConfigurations:
           - Event: s3:ObjectCreated:*
             Queue: !GetAtt PdfQueue.Arn
-            # Only PDFs under uploads/ are sent to the queue. Later steps write to
-            # other prefixes in the same bucket, so without this filter the
-            # pipeline would process its own output again.
+            # Only PDFs under uploads/ are sent to the queue. The function writes
+            # to processed/ and rejected/ in the same bucket, so without this
+            # filter the pipeline would process its own output again, forever.
             Filter:
               S3Key:
                 Rules:
@@ -80,16 +81,70 @@ Resources:
                   - Name: suffix
                     Value: .pdf
 
+  # One item per file name and content. Only the key attributes are declared here;
+  # DynamoDB doesn't need to know the others (status, violations, ...) in advance.
+  PdfResultsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      BillingMode: PAY_PER_REQUEST    # pay per read/write, nothing while idle
+      AttributeDefinitions:
+        - AttributeName: fileKey
+          AttributeType: S
+        - AttributeName: etag
+          AttributeType: S
+      KeySchema:
+        # Partition key: the path the file was uploaded to.
+        - AttributeName: fileKey
+          KeyType: HASH
+        # Sort key: identifies the content. A corrected file under the same name
+        # gets its own item, so the history of a file stays together.
+        - AttributeName: etag
+          KeyType: RANGE
+
   PdfCheckerFunction:
     Type: AWS::Serverless::Function
     Properties:
       CodeUri: src/pdf_checker/
       Handler: app.lambda_handler
+      Environment:
+        Variables:
+          TABLE_NAME: !Ref PdfResultsTable
       Policies:
-        # SAM policy template: read-only access to this one bucket.
+        # Written by hand instead of using SAM's S3CrudPolicy, which would allow
+        # reading, writing and deleting everywhere in the bucket. This way the
+        # function can't delete a result or overwrite an upload, even with a bug.
         # (SAM adds the permissions for reading the queue on its own.)
-        - S3ReadPolicy:
-            BucketName: !Ref UploadBucket
+        # The two "Annotation" actions are there because CopyObject also copies
+        # object annotations by default, and its documentation asks for them.
+        - Version: "2012-10-17"
+          Statement:
+            - Sid: TakeUploads
+              Effect: Allow
+              Action:
+                - s3:GetObject
+                - s3:GetObjectAnnotation
+                - s3:DeleteObject
+              Resource: !Sub "${UploadBucket.Arn}/uploads/*"
+            - Sid: StoreCheckedFiles
+              Effect: Allow
+              Action:
+                - s3:PutObject
+                - s3:PutObjectAnnotation
+              Resource:
+                - !Sub "${UploadBucket.Arn}/processed/*"
+                - !Sub "${UploadBucket.Arn}/rejected/*"
+            # Without this, S3 answers "access denied" instead of "not found" for
+            # a missing file, and the function couldn't tell the two apart.
+            - Sid: TellMissingFromForbidden
+              Effect: Allow
+              Action: s3:ListBucket
+              Resource: !GetAtt UploadBucket.Arn
+            - Sid: SaveAndLookUpResults
+              Effect: Allow
+              Action:
+                - dynamodb:PutItem
+                - dynamodb:GetItem
+              Resource: !GetAtt PdfResultsTable.Arn
       Events:
         PdfQueued:
           Type: SQS
@@ -114,8 +169,11 @@ Outputs:
     Description: Upload PDFs to s3://<this bucket>/uploads/
     Value: !Ref UploadBucket
   PdfCheckerFunctionName:
-    Description: Lambda function that reads the uploaded PDFs
+    Description: Lambda function that checks the uploaded PDFs
     Value: !Ref PdfCheckerFunction
+  PdfResultsTableName:
+    Description: DynamoDB table with one result per file
+    Value: !Ref PdfResultsTable
   PdfQueueName:
     Description: Queue between S3 and the Lambda function
     Value: !GetAtt PdfQueue.QueueName
