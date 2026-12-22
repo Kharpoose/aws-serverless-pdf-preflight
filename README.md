@@ -8,6 +8,11 @@ Built as a learning/portfolio project to practice event-driven architecture, fai
 
 ## Architecture
 
+![Architecture diagram: a PDF uploaded to S3 goes through SQS to Lambda, which saves the result in DynamoDB and moves the file to processed/ or rejected/](docs/pdf-preflight-architecture.png)
+
+<details>
+<summary>The same flow as a Mermaid diagram</summary>
+
 ```mermaid
 flowchart LR
     U["User"] -->|"upload PDF"| B["S3: uploads/"]
@@ -19,6 +24,8 @@ flowchart LR
     L -->|"rule broken"| R["S3: rejected/"]
     Q -->|"after 3 failed attempts"| D["SQS: PdfDeadLetterQueue"]
 ```
+
+</details>
 
 ## How it works
 
@@ -97,7 +104,8 @@ Sizes may be off by up to 1 mm, and portrait and landscape count as the same siz
 │   ├── letter-size.pdf            # US Letter, rejected
 │   └── broken.pdf                 # a text file, rejected as unreadable
 ├── docs/
-│   ├── ARCHITECTURE.md            # design decisions, settings and permissions
+│   ├── pdf-preflight-architecture.png  # the diagram above
+│   ├── ARCHITECTURE.md            # design decisions, data model and permissions
 │   └── LOGS.md                    # how to read the logs, line by line
 ├── .gitignore
 ├── LICENSE
