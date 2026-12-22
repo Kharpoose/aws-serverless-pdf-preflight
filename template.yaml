@@ -1,0 +1,124 @@
+AWSTemplateFormatVersion: "2010-09-09"
+# The SAM transform expands the short "AWS::Serverless::*" resources below
+# into plain CloudFormation (IAM role, SQS event source mapping, ...).
+Transform: AWS::Serverless-2016-10-31
+Description: >
+  Serverless PDF preflight pipeline.
+  Step 2: a PDF uploaded to S3 puts a message on an SQS queue; a Lambda function
+  reads the queue and logs basic PDF info. Messages that keep failing go to a DLQ.
+
+# Settings shared by every function in this template.
+Globals:
+  Function:
+    Runtime: python3.12
+    Timeout: 30        # seconds; the default (3 s) is too short for larger PDFs
+    MemorySize: 512    # MB; Lambda also gives more CPU as memory goes up
+
+Resources:
+  # Messages land here after 3 failed attempts and wait for a human to look at them.
+  PdfDeadLetterQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      MessageRetentionPeriod: 1209600    # 14 days, the maximum
+
+  PdfQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      # While Lambda works on a message, SQS hides it from other readers for this
+      # long. If the message fails, it becomes visible again after this time, so
+      # this is also the wait between attempts. AWS recommends at least 6 times
+      # the function timeout (6 x 30 = 180).
+      VisibilityTimeout: 180
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt PdfDeadLetterQueue.Arn
+        maxReceiveCount: 3
+
+  # Lets S3 send messages to the queue, but only from our own bucket.
+  # The bucket ARN is built from the name instead of !GetAtt UploadBucket.Arn:
+  # the bucket has to wait for this policy (see DependsOn below), so referring
+  # back to the bucket here would create a circular dependency.
+  PdfQueuePolicy:
+    Type: AWS::SQS::QueuePolicy
+    Properties:
+      Queues:
+        - !Ref PdfQueue
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: AllowUploadBucketToSend
+            Effect: Allow
+            Principal:
+              Service: s3.amazonaws.com
+            Action: sqs:SendMessage
+            Resource: !GetAtt PdfQueue.Arn
+            Condition:
+              ArnEquals:
+                aws:SourceArn: !Sub "arn:${AWS::Partition}:s3:::${AWS::StackName}-${AWS::AccountId}-${AWS::Region}"
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+
+  UploadBucket:
+    Type: AWS::S3::Bucket
+    # S3 checks that it may write to the queue at the moment the notification is
+    # configured, so the queue policy has to exist first.
+    DependsOn: PdfQueuePolicy
+    Properties:
+      # Built from the stack name, account ID and region, so it is globally unique.
+      BucketName: !Sub "${AWS::StackName}-${AWS::AccountId}-${AWS::Region}"
+      NotificationConfiguration:
+        QueueConfigurations:
+          - Event: s3:ObjectCreated:*
+            Queue: !GetAtt PdfQueue.Arn
+            # Only PDFs under uploads/ are sent to the queue. Later steps write to
+            # other prefixes in the same bucket, so without this filter the
+            # pipeline would process its own output again.
+            Filter:
+              S3Key:
+                Rules:
+                  - Name: prefix
+                    Value: uploads/
+                  - Name: suffix
+                    Value: .pdf
+
+  PdfCheckerFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: src/pdf_checker/
+      Handler: app.lambda_handler
+      Policies:
+        # SAM policy template: read-only access to this one bucket.
+        # (SAM adds the permissions for reading the queue on its own.)
+        - S3ReadPolicy:
+            BucketName: !Ref UploadBucket
+      Events:
+        PdfQueued:
+          Type: SQS
+          Properties:
+            Queue: !GetAtt PdfQueue.Arn
+            BatchSize: 5    # up to 5 messages per invocation
+            # The function reports which messages failed, so only those are retried.
+            # Without this, one bad message would send the whole batch back.
+            FunctionResponseTypes:
+              - ReportBatchItemFailures
+
+  # Lambda would create this log group on its own, but with "never expire"
+  # retention and outside the stack (so `sam delete` would leave it behind).
+  PdfCheckerLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/${PdfCheckerFunction}"
+      RetentionInDays: 7
+
+Outputs:
+  UploadBucketName:
+    Description: Upload PDFs to s3://<this bucket>/uploads/
+    Value: !Ref UploadBucket
+  PdfCheckerFunctionName:
+    Description: Lambda function that reads the uploaded PDFs
+    Value: !Ref PdfCheckerFunction
+  PdfQueueName:
+    Description: Queue between S3 and the Lambda function
+    Value: !GetAtt PdfQueue.QueueName
+  PdfDeadLetterQueueName:
+    Description: Messages that failed 3 times end up here
+    Value: !GetAtt PdfDeadLetterQueue.QueueName
