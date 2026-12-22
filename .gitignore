@@ -1,0 +1,17 @@
+# SAM build output
+.aws-sam/
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+.pytest_cache/
+
+# Local deploy settings (may contain e-mail / account-specific values)
+samconfig.toml
+
+# OS / editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
